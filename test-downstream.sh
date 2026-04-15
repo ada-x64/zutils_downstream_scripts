@@ -331,21 +331,6 @@ run_linux() {
         fi
         log "  Using: $repo_dir"
 
-        # Clean stale sysroot and buildroot so setup re-downloads them,
-        # but preserve .nanvix/cache (downloaded dependency tarballs).
-        # TODO: introduce a global dependency cache (like pnpm/uv/cargo)
-        #       so downloads are shared across all consumer worktrees.
-        local sysroot_dir="$repo_dir/.nanvix/sysroot"
-        local buildroot_dir="$repo_dir/.nanvix/buildroot"
-        if [[ -d "$sysroot_dir" ]]; then
-            rm -rf "$sysroot_dir"
-            log "  Cleaned stale sysroot"
-        fi
-        if [[ -d "$buildroot_dir" ]]; then
-            rm -rf "$buildroot_dir"
-            log "  Cleaned stale buildroot"
-        fi
-
         # Clean and recreate venv
         local venv_dir="$repo_dir/.nanvix/venv"
         [[ -d "$venv_dir" ]] && rm -rf "$venv_dir"
