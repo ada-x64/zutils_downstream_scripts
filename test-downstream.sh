@@ -13,17 +13,17 @@
 #   bash test-downstream.sh [options] [consumer...]
 #
 # Options:
-#   --platform linux|windows|both   Platform to test (default: auto-detect)
+#   --platform linux|windows|both   Platform to test (default: both)
 #   --repos-root DIR                Local repos root (default: ~/repos/nanvix)
 #   --win-repos-root DIR            Windows-side repos root for native NTFS perf
-#                                   (default: /mnt/c/Users/$USER/repos/nanvix)
+#                                   (default: auto-detected from %USERPROFILE%)
 #   --force-fallback                Force dependency version fallback (exit 7)
 #   --setup-only                    Only run setup (no Docker needed)
 #   --skip-build                    Skip wheel build (reuse existing)
 #   -h, --help                      Show this help
 #
 # Examples:
-#   bash test-downstream.sh                            # Auto-detect, all consumers
+#   bash test-downstream.sh                            # Both platforms, all consumers
 #   bash test-downstream.sh --setup-only sqlite        # Setup only, sqlite
 #   bash test-downstream.sh --force-fallback sqlite    # Test fallback reporting
 #   bash test-downstream.sh --platform both            # Run on both platforms
@@ -38,16 +38,32 @@ set -euo pipefail
 
 # --- Configuration -----------------------------------------------------------
 
-ALL_CONSUMERS=(sqlite cpython)
+CONSUMERS_URL="https://raw.githubusercontent.com/nanvix/workflows/refs/heads/main/consumer-repos.json"
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+CONSUMERS_CACHE="$SCRIPT_DIR/consumer-repos.json"
+
 ZUTILS_ROOT="$(pwd)"
-REPOS_ROOT="${NANVIX_REPOS_ROOT:-$HOME/repos/nanvix}"
-WIN_REPOS_ROOT="${NANVIX_WIN_REPOS_ROOT:-/mnt/c/Users/$USER/repos/nanvix}"
+REPOS_ROOT="${NANVIX_REPOS_ROOT:-$HOME/repos}"
+
+# Resolve the Windows user's home directory for the default WIN_REPOS_ROOT.
+# cmd.exe /C writes the value followed by \r\n; strip the carriage return.
+if [[ -z "${NANVIX_WIN_REPOS_ROOT:-}" ]]; then
+    _win_userprofile="$(cmd.exe /C 'echo %USERPROFILE%' 2>/dev/null | tr -d '\r' || true)"
+    if [[ -n "$_win_userprofile" ]]; then
+        _win_home="$(wslpath -u "$_win_userprofile" 2>/dev/null || true)"
+    fi
+    WIN_REPOS_ROOT="${_win_home:-/mnt/c/Users/$USER}/repos"
+    unset _win_userprofile _win_home
+else
+    WIN_REPOS_ROOT="$NANVIX_WIN_REPOS_ROOT"
+fi
 
 PLATFORM=""
 SETUP_ONLY=false
 SKIP_BUILD=false
 FORCE_FALLBACK=false
 CONSUMERS=()
+USER_CONSUMERS=false
 
 # --- Parse args ---------------------------------------------------------------
 
@@ -84,29 +100,36 @@ while [[ $# -gt 0 ]]; do
         ;;
     *)
         CONSUMERS+=("$1")
+        USER_CONSUMERS=true
         shift
         ;;
     esac
 done
 
 if [[ ${#CONSUMERS[@]} -eq 0 ]]; then
-    CONSUMERS=("${ALL_CONSUMERS[@]}")
+    # Fetch consumer list from source of truth; cache locally.
+    if json=$(curl -fsSL "$CONSUMERS_URL" 2>/dev/null); then
+        echo "$json" > "$CONSUMERS_CACHE"
+    elif [[ -f "$CONSUMERS_CACHE" ]]; then
+        log "Using cached consumer list"
+        json=$(cat "$CONSUMERS_CACHE")
+    else
+        fail "Cannot fetch consumer list and no cache at $CONSUMERS_CACHE"
+        exit 1
+    fi
+    mapfile -t CONSUMERS < <(echo "$json" | jq -r '.[]')
 fi
 
 # Auto-detect platform if not specified
 if [[ -z "$PLATFORM" ]]; then
-    if grep -qi microsoft /proc/version 2>/dev/null; then
-        PLATFORM="windows"
-    else
-        PLATFORM="linux"
-    fi
+    PLATFORM="both"
 fi
 
 # --- Helpers ------------------------------------------------------------------
 
-log() { echo -e "\033[1;34m>>>\033[0m $*"; }
-ok() { echo -e "\033[1;32m OK\033[0m $*"; }
-fail() { echo -e "\033[1;31mFAIL\033[0m $*"; }
+log() { printf '\033[1;34m>>>\033[0m %s\n' "$*"; }
+ok() { printf '\033[1;32m OK\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31mFAIL\033[0m %s\n' "$*"; }
 
 TOTAL_FAILED=0
 
@@ -150,6 +173,7 @@ build_wheel() {
 
 # resolve_repo_dir <consumer> [repos_root]
 #   Prints the worktree path for the consumer's default branch.
+#   Clones the bare repo from GitHub if it doesn't exist locally.
 #   Creates the worktree if it doesn't exist yet.
 #   Uses $REPOS_ROOT if repos_root is not provided.
 resolve_repo_dir() {
@@ -157,33 +181,67 @@ resolve_repo_dir() {
     local repos_root="${2:-$REPOS_ROOT}"
     local bare_root="$repos_root/$consumer"
 
+    # Clone if missing.
     if [[ ! -d "$bare_root" ]]; then
-        fail "  $consumer: no repo at $bare_root"
-        return 1
+        log "  $consumer: cloning bare repo to $bare_root" >&2
+        mkdir -p "$repos_root"
+        if ! git clone --bare "https://github.com/$consumer.git" "$bare_root" >&2 2>&1; then
+            fail "  $consumer: git clone --bare failed" >&2
+            return 1
+        fi
+        # Set up fetch refspec so subsequent git fetch updates refs/heads/*.
+        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+        ok "  $consumer: cloned" >&2
     fi
+
+    # Ensure fetch refspec exists (fix pre-existing bare repos without one).
+    local cur_fetch
+    cur_fetch=$(git -C "$bare_root" config --get remote.origin.fetch 2>/dev/null || true)
+    if [[ -z "$cur_fetch" ]]; then
+        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+    fi
+
+    # Fetch latest from origin.
+    log "  $consumer: fetching latest" >&2
+    git -C "$bare_root" fetch origin --prune >&2 2>&1 || true
 
     # Look for an existing nanvix/v* worktree directory.
     local candidates
     candidates=("$bare_root"/nanvix/v*)
     if [[ -d "${candidates[0]}" ]]; then
-        # Pick the last match (highest version by sort order).
-        echo "${candidates[-1]}"
+        local wt_dir="${candidates[-1]}"
+        # Update worktree to latest.
+        log "  $consumer: updating worktree at $wt_dir" >&2
+        git -C "$wt_dir" reset --hard >&2 2>&1 || true
+        echo "$wt_dir"
         return 0
     fi
 
-    # No worktree yet — determine the default branch and create one.
-    local default_ref
-    default_ref=$(git -C "$bare_root" symbolic-ref refs/remotes/origin/HEAD 2>/dev/null || true)
-    default_ref="${default_ref#refs/remotes/origin/}"
+    # No worktree yet — find the target branch.
+    local target_ref=""
 
-    if [[ -z "$default_ref" ]]; then
-        fail "  $consumer: no nanvix/v* worktree and cannot determine default branch"
+    # Prefer nanvix/v* branches (check both local and remote ref namespaces).
+    target_ref=$(git -C "$bare_root" for-each-ref --sort=version:refname \
+        --format='%(refname:short)' 'refs/heads/nanvix/v*' 'refs/remotes/origin/nanvix/v*' \
+        2>/dev/null | tail -1)
+    # Strip remote prefix if present (e.g. "origin/nanvix/v3.49.0" → "nanvix/v3.49.0").
+    target_ref="${target_ref#origin/}"
+
+    # Fallback: default branch (bare repo HEAD).
+    if [[ -z "$target_ref" ]]; then
+        local symref
+        symref=$(git -C "$bare_root" symbolic-ref HEAD 2>/dev/null || true)
+        target_ref="${symref#refs/heads/}"
+    fi
+
+    if [[ -z "$target_ref" ]]; then
+        fail "  $consumer: no nanvix/v* branch and cannot determine default branch" >&2
         return 1
     fi
 
-    local wt_dir="$bare_root/$default_ref"
-    log "  $consumer: creating worktree for $default_ref"
-    git -C "$bare_root" worktree add "$wt_dir" "$default_ref" 2>&1
+    local wt_dir="$bare_root/$target_ref"
+    log "  $consumer: creating worktree for $target_ref" >&2
+    git -C "$bare_root" worktree add "$wt_dir" "$target_ref" >&2 2>&1
     echo "$wt_dir"
 }
 
@@ -394,55 +452,33 @@ run_windows() {
     local work_dir="/mnt/c/tmp/nanvix-downstream-test"
 
     log "=== Windows Downstream Test ==="
-    log "Windows repos root: $WIN_REPOS_ROOT"
     build_wheel "$work_dir"
-
-    # Resolve each consumer's repo path from the Windows-side repos root
-    # and convert to Windows paths for native NTFS performance.
-    local repo_dirs_win=()
-    local valid_consumers=()
-    for consumer in "${CONSUMERS[@]}"; do
-        local repo_dir
-        if ! repo_dir=$(resolve_repo_dir "$consumer" "$WIN_REPOS_ROOT"); then
-            fail "  $consumer: skipping (not found)"
-            continue
-        fi
-        log "  $consumer: $repo_dir"
-        repo_dirs_win+=("$(wslpath -w "$repo_dir")")
-        valid_consumers+=("$consumer")
-    done
-
-    if [[ ${#valid_consumers[@]} -eq 0 ]]; then
-        fail "No consumers resolved — nothing to test"
-        TOTAL_FAILED=$((TOTAL_FAILED + 1))
-        return
-    fi
 
     local wheel_win
     wheel_win=$(wslpath -w "$WHEEL_FILE")
 
-    # Generate PowerShell test script
-    local ps_script="$work_dir/run-tests.ps1"
-    local results_file="$work_dir/results.json"
-    local results_win
-    results_win=$(wslpath -w "$results_file")
+    local repos_root_win
+    repos_root_win=$(wslpath -w "$WIN_REPOS_ROOT")
 
-    # Copy the PowerShell script next to the bash script into the work dir.
+    # Copy the PowerShell script into the work dir.
     local ps_src
     ps_src="$(dirname "$(readlink -f "$0")")/test-downstream.ps1"
     local ps_script="$work_dir/run-tests.ps1"
     cp "$ps_src" "$ps_script"
-
     ok "Copied $ps_script"
 
-    # Launch PowerShell
+    # Launch PowerShell — let it handle repo resolution with native Git for Windows.
+    # Consumer list: only forward if user specified on CLI; otherwise PS1 fetches its own.
     log "Launching pwsh.exe..."
-    log "Consumers: ${valid_consumers[*]}"
     log "Setup only: $SETUP_ONLY"
     echo ""
 
     local ps_script_win
     ps_script_win=$(wslpath -w "$ps_script")
+
+    local results_file="$work_dir/results.json"
+    local results_win
+    results_win=$(wslpath -w "$results_file")
 
     local setup_flag=""
     [[ "$SETUP_ONLY" == true ]] && setup_flag="-SetupOnly"
@@ -450,11 +486,18 @@ run_windows() {
     local fallback_flag=""
     [[ "$FORCE_FALLBACK" == true ]] && fallback_flag="-ForceFallback"
 
+    local consumers_flag=()
+    if [[ "$USER_CONSUMERS" == true ]]; then
+        local consumers_csv
+        consumers_csv=$(IFS=','; echo "${CONSUMERS[*]}")
+        consumers_flag=(-Consumers "$consumers_csv")
+    fi
+
     pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "$ps_script_win" \
         -WheelPath "$wheel_win" \
-        -Consumers "${valid_consumers[@]}" \
-        -RepoPaths "${repo_dirs_win[@]}" \
+        -ReposRoot "$repos_root_win" \
         -ResultsFile "$results_win" \
+        "${consumers_flag[@]}" \
         $setup_flag $fallback_flag
 
     local rc=$?

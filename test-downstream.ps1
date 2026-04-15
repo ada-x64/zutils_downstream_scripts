@@ -22,9 +22,9 @@
 param(
     [string]$WheelPath,
     [string]$ZutilsRoot,
-    [string[]]$Consumers = @("sqlite", "cpython"),
+    [string[]]$Consumers,
     [string[]]$RepoPaths,
-    [string]$ReposRoot = (Join-Path $env:USERPROFILE "repos\nanvix"),
+    [string]$ReposRoot = (Join-Path $env:USERPROFILE "repos"),
     [string]$ResultsFile = (Join-Path $env:TEMP "nanvix-downstream-results.json"),
     [switch]$SetupOnly,
     [switch]$SkipBuild,
@@ -32,23 +32,51 @@ param(
 )
 
 # ForceFallback implies SetupOnly (same as bash script).
-if ($ForceFallback) { $SetupOnly = [switch]::Present }
+if ($ForceFallback)
+{ $SetupOnly = [switch]::Present 
+}
 
 $ErrorActionPreference = 'Continue'
 $results = @{}
 
+# --- Fetch consumer list ------------------------------------------------------
+
+$ConsumersUrl = "https://raw.githubusercontent.com/nanvix/workflows/refs/heads/main/consumer-repos.json"
+$ConsumersCache = Join-Path $PSScriptRoot "consumer-repos.json"
+
+if (-not $Consumers) {
+    try {
+        $json = Invoke-RestMethod -Uri $ConsumersUrl -ErrorAction Stop
+        $json | ConvertTo-Json | Out-File -FilePath $ConsumersCache -Encoding utf8
+        $Consumers = @($json)
+    } catch {
+        if (Test-Path $ConsumersCache) {
+            Write-Host "Using cached consumer list" -ForegroundColor DarkGray
+            $Consumers = @(Get-Content $ConsumersCache | ConvertFrom-Json)
+        } else {
+            Write-Host "ERROR: Cannot fetch consumer list and no cache at $ConsumersCache" -ForegroundColor Red
+            exit 1
+        }
+    }
+} elseif ($Consumers.Count -eq 1 -and $Consumers[0] -match ',') {
+    # Comma-separated list passed from WSL bash — split it.
+    $Consumers = $Consumers[0] -split ','
+}
+
 # Ensure GnuWin32 Make is on PATH (common install location)
 $gnuwin32 = "C:\Program Files (x86)\GnuWin32\bin"
-if ((Test-Path $gnuwin32) -and ($env:PATH -notlike "*GnuWin32*")) {
+if ((Test-Path $gnuwin32) -and ($env:PATH -notlike "*GnuWin32*"))
+{
     $env:PATH = "$gnuwin32;$env:PATH"
     Write-Host "Injected GnuWin32 into PATH: $gnuwin32" -ForegroundColor DarkGray
 }
 
 # --- Resolve-RepoDir ----------------------------------------------------------
 # Mirrors resolve_repo_dir() from test-downstream.sh.
-# Looks for a bare repo at $ReposRoot\$Consumer, scans for existing nanvix\v*
-# worktree directories, and creates one if none exist.
-function Resolve-RepoDir {
+# Clones the bare repo from GitHub if it doesn't exist locally.
+# Looks for existing nanvix\v* worktree directories, creates one if none exist.
+function Resolve-RepoDir
+{
     param(
         [string]$Consumer,
         [string]$Root
@@ -56,56 +84,111 @@ function Resolve-RepoDir {
 
     $bareRoot = Join-Path $Root $Consumer
 
-    if (-not (Test-Path $bareRoot)) {
-        Write-Host "  $Consumer`: no repo at $bareRoot" -ForegroundColor Red
-        return $null
+    # Clone if missing.
+    if (-not (Test-Path $bareRoot))
+    {
+        Write-Host "  $Consumer`: cloning bare repo to $bareRoot" -ForegroundColor DarkGray
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+        $cloneUrl = "https://github.com/$Consumer.git"
+        git clone --bare $cloneUrl $bareRoot 2>&1 |
+            ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0)
+        {
+            Write-Host "  $Consumer`: git clone --bare failed" -ForegroundColor Red
+            return $null
+        }
+        # Set up fetch refspec so subsequent git fetch updates refs/heads/*.
+        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+        Write-Host "  $Consumer`: cloned" -ForegroundColor Green
     }
+
+    # Ensure fetch refspec exists (fix pre-existing bare repos without one).
+    $curFetch = git -C $bareRoot config --get remote.origin.fetch 2>$null
+    if (-not $curFetch) {
+        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+    }
+
+    # Fetch latest from origin.
+    Write-Host "  $Consumer`: fetching latest" -ForegroundColor DarkGray
+    git -C $bareRoot fetch origin --prune 2>&1 | ForEach-Object { Write-Host "    $_" }
 
     # Look for existing nanvix\v* worktree directories.
     $wtParent = Join-Path $bareRoot "nanvix"
-    if (Test-Path $wtParent) {
+    if (Test-Path $wtParent)
+    {
         $candidates = Get-ChildItem -Path $wtParent -Directory -Filter "v*" |
             Sort-Object Name
-        if ($candidates.Count -gt 0) {
-            return $candidates[-1].FullName
+        if ($candidates.Count -gt 0)
+        {
+            $wtDir = $candidates[-1].FullName
+            # Update worktree to latest.
+            Write-Host "  $Consumer`: updating worktree at $wtDir" -ForegroundColor DarkGray
+            git -C $wtDir reset --hard 2>&1 | ForEach-Object { Write-Host "    $_" }
+            return $wtDir
         }
     }
 
-    # No worktree yet — determine the default branch and create one.
-    $defaultRef = $null
-    try {
-        $symRef = git -C $bareRoot symbolic-ref refs/remotes/origin/HEAD 2>$null
-        if ($symRef -match "refs/remotes/origin/(.+)") {
-            $defaultRef = $Matches[1]
-        }
-    } catch {}
+    # No worktree yet — find the target branch.
+    $targetRef = $null
 
-    if (-not $defaultRef) {
-        Write-Host "  $Consumer`: no nanvix\v* worktree and cannot determine default branch" -ForegroundColor Red
+    # Prefer nanvix/v* branches (check both local and remote ref namespaces).
+    $refs = git -C $bareRoot for-each-ref --sort=version:refname `
+        --format='%(refname:short)' 'refs/heads/nanvix/v*' 'refs/remotes/origin/nanvix/v*' 2>$null
+    if ($refs)
+    {
+        $refList = @($refs) | Where-Object { $_ }
+        if ($refList.Count -gt 0)
+        {
+            $targetRef = $refList[-1] -replace '^origin/', ''
+        }
+    }
+
+    # Fallback: default branch (bare repo HEAD).
+    if (-not $targetRef)
+    {
+        try
+        {
+            $symRef = git -C $bareRoot symbolic-ref HEAD 2>$null
+            if ($symRef -match "refs/heads/(.+)")
+            {
+                $targetRef = $Matches[1]
+            }
+        } catch
+        {
+        }
+    }
+
+    if (-not $targetRef)
+    {
+        Write-Host "  $Consumer`: no nanvix/v* branch and cannot determine default branch" -ForegroundColor Red
         return $null
     }
 
-    $wtDir = Join-Path $bareRoot $defaultRef
-    Write-Host "  $Consumer`: creating worktree for $defaultRef" -ForegroundColor DarkGray
-    git -C $bareRoot worktree add $wtDir $defaultRef 2>&1 |
+    $wtDir = Join-Path $bareRoot $targetRef
+    Write-Host "  $Consumer`: creating worktree for $targetRef" -ForegroundColor DarkGray
+    git -C $bareRoot worktree add $wtDir $targetRef 2>&1 |
         ForEach-Object { Write-Host "    $_" }
     return $wtDir
 }
 
 # --- Build-Wheel --------------------------------------------------------------
 # Builds a nanvix-zutil wheel from $ZutilsRoot into a temp directory.
-function Build-Wheel {
+function Build-Wheel
+{
     param([string]$ZutilsPath)
 
     $wheelDir = Join-Path $env:TEMP "nanvix-downstream-test\wheel"
-    if (-not (Test-Path $wheelDir)) {
+    if (-not (Test-Path $wheelDir))
+    {
         New-Item -ItemType Directory -Path $wheelDir -Force | Out-Null
     }
 
-    if ($SkipBuild) {
+    if ($SkipBuild)
+    {
         $existing = Get-ChildItem -Path $wheelDir -Filter "*.whl" -ErrorAction SilentlyContinue |
             Select-Object -First 1
-        if ($existing) {
+        if ($existing)
+        {
             Write-Host "Reusing: $($existing.Name)" -ForegroundColor Green
             return $existing.FullName
         }
@@ -121,7 +204,8 @@ function Build-Wheel {
 
     $built = Get-ChildItem -Path $wheelDir -Filter "*.whl" -ErrorAction SilentlyContinue |
         Select-Object -First 1
-    if (-not $built) {
+    if (-not $built)
+    {
         Write-Host "FAIL: Wheel build produced no .whl file" -ForegroundColor Red
         exit 1
     }
@@ -130,8 +214,10 @@ function Build-Wheel {
 }
 
 # --- Resolve wheel path -------------------------------------------------------
-if (-not $WheelPath) {
-    if (-not $ZutilsRoot) {
+if (-not $WheelPath)
+{
+    if (-not $ZutilsRoot)
+    {
         Write-Host "ERROR: Provide either -WheelPath or -ZutilsRoot" -ForegroundColor Red
         exit 1
     }
@@ -139,16 +225,20 @@ if (-not $WheelPath) {
 }
 
 # --- Resolve repo paths if not provided ---------------------------------------
-if (-not $RepoPaths) {
+if (-not $RepoPaths)
+{
     Write-Host "Resolving repos from $ReposRoot ..." -ForegroundColor DarkGray
     $resolvedPaths = @()
     $resolvedConsumers = @()
-    foreach ($c in $Consumers) {
+    foreach ($c in $Consumers)
+    {
         $dir = Resolve-RepoDir -Consumer $c -Root $ReposRoot
-        if ($dir) {
+        if ($dir)
+        {
             $resolvedPaths += $dir
             $resolvedConsumers += $c
-        } else {
+        } else
+        {
             $results[$c] = @{ status = "SKIP"; reason = "not found at $ReposRoot\$c" }
         }
     }
@@ -163,13 +253,15 @@ Write-Host "Repos root: $ReposRoot"
 Write-Host "Setup only: $SetupOnly"
 Write-Host ""
 
-for ($i = 0; $i -lt $Consumers.Count; $i++) {
+for ($i = 0; $i -lt $Consumers.Count; $i++)
+{
     $consumer = $Consumers[$i]
     $repoDir = $RepoPaths[$i]
     Write-Host "`n--- Testing nanvix/$consumer ---" -ForegroundColor Yellow
     Write-Host "  Repo: $repoDir"
 
-    if (-not (Test-Path $repoDir)) {
+    if (-not (Test-Path $repoDir))
+    {
         Write-Host "  SKIP: repo not found at $repoDir" -ForegroundColor Red
         $results[$consumer] = @{ status = "SKIP"; reason = "not found" }
         continue
@@ -177,25 +269,29 @@ for ($i = 0; $i -lt $Consumers.Count; $i++) {
 
     # Clean any existing venv to force reinstall with our wheel
     $venvDir = Join-Path $repoDir ".nanvix\venv"
-    if (Test-Path $venvDir) {
+    if (Test-Path $venvDir)
+    {
         Write-Host "  Removing existing venv..."
         Remove-Item -Recurse -Force $venvDir
     }
 
     # Create fresh venv and install our wheel
     Write-Host "  Creating venv and installing local wheel..."
-    try {
+    try
+    {
         python -m venv $venvDir
         $venvPip = Join-Path $venvDir "Scripts\pip.exe"
         $venvPython = Join-Path $venvDir "Scripts\python.exe"
         & $venvPip install --quiet $WheelPath
-        if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+        if ($LASTEXITCODE -ne 0)
+        { throw "pip install failed" 
+        }
 
         # Verify installed version
         $ver = & $venvPython -c "import nanvix_zutil; print('OK')" 2>&1
         Write-Host "  nanvix_zutil import: $ver"
-    }
-    catch {
+    } catch
+    {
         Write-Host "  FAIL: venv setup failed: $_" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "venv"; error = "$_" }
         continue
@@ -210,16 +306,23 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     Write-Host "  Running: nanvix-zutil setup" -ForegroundColor Cyan
     Push-Location $repoDir
 
-    if ($ForceFallback) {
+    if ($ForceFallback)
+    {
         # Parse [dependencies] and set NANVIX_VERSION_<NAME> env vars
         # to force fallback resolution.
         Write-Host "  Forcing dependency fallback..." -ForegroundColor Yellow
         $manifest = Join-Path $repoDir ".nanvix\nanvix.toml"
         $inDeps = $false
-        foreach ($line in Get-Content $manifest) {
-            if ($line -match '^\[dependencies\]') { $inDeps = $true; continue }
-            if ($line -match '^\[') { $inDeps = $false; continue }
-            if ($inDeps -and $line -match '^([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"') {
+        foreach ($line in Get-Content $manifest)
+        {
+            if ($line -match '^\[dependencies\]')
+            { $inDeps = $true; continue 
+            }
+            if ($line -match '^\[')
+            { $inDeps = $false; continue 
+            }
+            if ($inDeps -and $line -match '^([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"')
+            {
                 $depName = $Matches[1].ToUpper() -replace '-','_'
                 $depVer = $Matches[2]
                 $envKey = "NANVIX_VERSION_$depName"
@@ -233,14 +336,18 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     & $venvPython -c $ShimCode setup 2>&1 | ForEach-Object { Write-Host "    $_" }
     $setupExit = $LASTEXITCODE
 
-    if ($ForceFallback) {
-        if ($setupExit -eq 7) {
+    if ($ForceFallback)
+    {
+        if ($setupExit -eq 7)
+        {
             Write-Host "  setup: DEGRADED (exit 7) — fallback reporting works" -ForegroundColor Green
             $results[$consumer] = @{ status = "OK"; phases = @("fallback verified") }
-        } elseif ($setupExit -eq 0) {
+        } elseif ($setupExit -eq 0)
+        {
             Write-Host "  FAIL: expected exit 7 but got 0 — fallback not triggered" -ForegroundColor Red
             $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "fallback not triggered" }
-        } else {
+        } else
+        {
             Write-Host "  FAIL: expected exit 7 but got $setupExit" -ForegroundColor Red
             $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
         }
@@ -248,7 +355,8 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
         continue
     }
 
-    if ($setupExit -ne 0) {
+    if ($setupExit -ne 0)
+    {
         Write-Host "  FAIL: setup failed (exit $setupExit)" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
         Pop-Location
@@ -257,7 +365,8 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     Write-Host "  setup: OK" -ForegroundColor Green
     $results[$consumer] = @{ status = "OK"; phases = @("setup") }
 
-    if ($SetupOnly) {
+    if ($SetupOnly)
+    {
         Write-Host "  (skipping build/test — setup-only mode)" -ForegroundColor DarkGray
         Pop-Location
         continue
@@ -265,13 +374,16 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
 
     # Phase 2: build (with Docker)
     Write-Host "  Running: nanvix-zutil --with-docker build" -ForegroundColor Cyan
-    try {
+    try
+    {
         & $venvPython -c $ShimCode --with-docker build 2>&1 | ForEach-Object { Write-Host "    $_" }
-        if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ne 0)
+        { throw "build failed (exit $LASTEXITCODE)" 
+        }
         Write-Host "  build: OK" -ForegroundColor Green
         $results[$consumer].phases += "build"
-    }
-    catch {
+    } catch
+    {
         Write-Host "  FAIL: build: $_" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "build"; error = "$_" }
         Pop-Location
@@ -280,13 +392,16 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
 
     # Phase 3: test (with Docker)
     Write-Host "  Running: nanvix-zutil --with-docker test" -ForegroundColor Cyan
-    try {
+    try
+    {
         & $venvPython -c $ShimCode --with-docker test 2>&1 | ForEach-Object { Write-Host "    $_" }
-        if ($LASTEXITCODE -ne 0) { throw "test failed (exit $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ne 0)
+        { throw "test failed (exit $LASTEXITCODE)" 
+        }
         Write-Host "  test: OK" -ForegroundColor Green
         $results[$consumer].phases += "test"
-    }
-    catch {
+    } catch
+    {
         Write-Host "  FAIL: test: $_" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "test"; error = "$_" }
         Pop-Location
@@ -303,10 +418,12 @@ $json | Out-File -FilePath $ResultsFile -Encoding utf8
 Write-Host $json
 
 $failed = ($results.Values | Where-Object { $_.status -ne "OK" }).Count
-if ($failed -gt 0) {
+if ($failed -gt 0)
+{
     Write-Host "`n$failed consumer(s) FAILED" -ForegroundColor Red
     exit 1
-} else {
+} else
+{
     Write-Host "`nAll consumers passed!" -ForegroundColor Green
     exit 0
 }
