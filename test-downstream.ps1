@@ -286,6 +286,21 @@ for ($i = 0; $i -lt $Consumers.Count; $i++)
         continue
     }
 
+    # Clean stale sysroot and buildroot so setup re-downloads them,
+    # but preserve .nanvix\cache (downloaded dependency tarballs).
+    # TODO: introduce a global dependency cache (like pnpm/uv/cargo)
+    #       so downloads are shared across all consumer worktrees.
+    $sysrootDir = Join-Path $repoDir ".nanvix\sysroot"
+    $buildrootDir = Join-Path $repoDir ".nanvix\buildroot"
+    if (Test-Path $sysrootDir) {
+        Remove-Item -Recurse -Force $sysrootDir -ErrorAction SilentlyContinue
+        Write-Host "  Cleaned stale sysroot" -ForegroundColor DarkGray
+    }
+    if (Test-Path $buildrootDir) {
+        Remove-Item -Recurse -Force $buildrootDir -ErrorAction SilentlyContinue
+        Write-Host "  Cleaned stale buildroot" -ForegroundColor DarkGray
+    }
+
     # Clean any existing venv to force reinstall with our wheel
     $venvDir = Join-Path $repoDir ".nanvix\venv"
     if (Test-Path $venvDir)
