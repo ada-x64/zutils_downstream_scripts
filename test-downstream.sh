@@ -65,6 +65,14 @@ FORCE_FALLBACK=false
 CONSUMERS=()
 USER_CONSUMERS=false
 
+# --- Helpers ------------------------------------------------------------------
+
+log() { printf '\033[1;34m>>>\033[0m %s\n' "$*"; }
+ok() { printf '\033[1;32m OK\033[0m %s\n' "$*"; }
+fail() { printf '\033[1;31mFAIL\033[0m %s\n' "$*"; }
+
+TOTAL_FAILED=0
+
 # --- Parse args ---------------------------------------------------------------
 
 while [[ $# -gt 0 ]]; do
@@ -125,14 +133,6 @@ if [[ -z "$PLATFORM" ]]; then
     PLATFORM="both"
 fi
 
-# --- Helpers ------------------------------------------------------------------
-
-log() { printf '\033[1;34m>>>\033[0m %s\n' "$*"; }
-ok() { printf '\033[1;32m OK\033[0m %s\n' "$*"; }
-fail() { printf '\033[1;31mFAIL\033[0m %s\n' "$*"; }
-
-TOTAL_FAILED=0
-
 # --- Wheel build (shared) ----------------------------------------------------
 
 build_wheel() {
@@ -185,7 +185,7 @@ resolve_repo_dir() {
     if [[ ! -d "$bare_root" ]]; then
         log "  $consumer: cloning bare repo to $bare_root" >&2
         mkdir -p "$repos_root"
-        if ! git clone --bare "https://github.com/$consumer.git" "$bare_root" >&2 2>&1; then
+        if ! git clone --bare "https://github.com/$consumer.git" "$bare_root" 2>&1; then
             fail "  $consumer: git clone --bare failed" >&2
             return 1
         fi
@@ -203,7 +203,7 @@ resolve_repo_dir() {
 
     # Fetch latest from origin.
     log "  $consumer: fetching latest" >&2
-    git -C "$bare_root" fetch origin --prune >&2 2>&1 || true
+    git -C "$bare_root" fetch origin --prune 2>&1 || true
 
     # Look for an existing nanvix/v* worktree directory.
     local candidates
@@ -214,9 +214,9 @@ resolve_repo_dir() {
         local branch
         branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
         log "  $consumer: updating worktree at $wt_dir" >&2
-        git -C "$wt_dir" fetch origin >&2 2>&1 || true
+        git -C "$wt_dir" fetch origin 2>&1 || true
         if [[ -n "$branch" ]]; then
-            git -C "$wt_dir" reset --hard "origin/$branch" >&2 2>&1 || true
+            git -C "$wt_dir" reset --hard "origin/$branch" 2>&1 || true
         fi
         echo "$wt_dir"
         return 0
@@ -251,16 +251,16 @@ resolve_repo_dir() {
         local branch
         branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
         log "  $consumer: updating worktree at $wt_dir" >&2
-        git -C "$wt_dir" fetch origin >&2 2>&1 || true
+        git -C "$wt_dir" fetch origin 2>&1 || true
         if [[ -n "$branch" ]]; then
-            git -C "$wt_dir" reset --hard "origin/$branch" >&2 2>&1 || true
+            git -C "$wt_dir" reset --hard "origin/$branch" 2>&1 || true
         fi
         echo "$wt_dir"
         return 0
     fi
 
     log "  $consumer: creating worktree for $target_ref" >&2
-    git -C "$bare_root" worktree add "$wt_dir" "$target_ref" >&2 2>&1
+    git -C "$bare_root" worktree add "$wt_dir" "$target_ref" 2>&1
     echo "$wt_dir"
 }
 
@@ -293,7 +293,7 @@ export_fallback_env() {
         if $in_deps && [[ "$line" =~ ^([a-zA-Z0-9_-]+)[[:space:]]*=[[:space:]]*\"([^\"]+)\" ]]; then
             local name="${BASH_REMATCH[1]}"
             local version="${BASH_REMATCH[2]}"
-            local env_key="NANVIX_VERSION_${name^^}"
+            local env_key="NANVIX_VERSION_${name^^//-/_}"
             local env_val="${version}-nanvix-99.99.99"
             export "$env_key=$env_val"
             log "  $env_key=$env_val"
@@ -524,8 +524,12 @@ run_windows() {
     if [[ $rc -eq 0 ]]; then
         ok "Windows: All consumers passed!"
     else
-        fail "Windows: Some consumers failed. See $results_file"
-        TOTAL_FAILED=$((TOTAL_FAILED + 1))
+        local win_failed=1
+        if [[ -f "$results_file" ]]; then
+            win_failed=$(jq '[.[] | select(.status != "OK")] | length' "$results_file" 2>/dev/null || echo 1)
+        fi
+        fail "Windows: $win_failed consumer(s) failed. See $results_file"
+        TOTAL_FAILED=$((TOTAL_FAILED + win_failed))
     fi
 }
 

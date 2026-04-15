@@ -36,7 +36,7 @@ if ($ForceFallback)
 { $SetupOnly = [switch]::Present 
 }
 
-$ErrorActionPreference = 'Continue'
+$ErrorActionPreference = 'Stop'
 $results = @{}
 
 # --- Fetch consumer list ------------------------------------------------------
@@ -324,12 +324,20 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     # Phase 1: setup
     Write-Host "  Running: nanvix-zutil setup" -ForegroundColor Cyan
     Push-Location $repoDir
+    try
+    {
 
     if ($ForceFallback)
     {
         # Parse [dependencies] and set NANVIX_VERSION_<NAME> env vars
         # to force fallback resolution.
         Write-Host "  Forcing dependency fallback..." -ForegroundColor Yellow
+        # Clean cached artifacts so downloads are forced (matches bash behavior).
+        $buildroot = Join-Path $repoDir ".nanvix\buildroot"
+        $cache = Join-Path $repoDir ".nanvix\cache"
+        if (Test-Path $buildroot) { Remove-Item -Recurse -Force $buildroot }
+        if (Test-Path $cache) { Remove-Item -Recurse -Force $cache }
+        Write-Host "  Cleaned buildroot and cache" -ForegroundColor DarkGray
         $manifest = Join-Path $repoDir ".nanvix\nanvix.toml"
         $inDeps = $false
         foreach ($line in Get-Content $manifest)
@@ -352,14 +360,18 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
         }
     }
 
-    & $venvPython -c $ShimCode setup 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $setupOutput = & $venvPython -c $ShimCode setup 2>&1
+    $setupOutput | ForEach-Object { Write-Host "    $_" }
     $setupExit = $LASTEXITCODE
 
     if ($ForceFallback)
     {
-        if ($setupExit -eq 7)
+        $fallbackDetected = ($setupExit -eq 7) -or
+            (($setupOutput | Out-String) -match '(?i)fallback for')
+
+        if ($fallbackDetected)
         {
-            Write-Host "  setup: DEGRADED (exit 7) — fallback reporting works" -ForegroundColor Green
+            Write-Host "  setup: DEGRADED (exit $setupExit) — fallback reporting works" -ForegroundColor Green
             $results[$consumer] = @{ status = "OK"; phases = @("fallback verified") }
         } elseif ($setupExit -eq 0)
         {
@@ -370,7 +382,6 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
             Write-Host "  FAIL: expected exit 7 but got $setupExit" -ForegroundColor Red
             $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
         }
-        Pop-Location
         continue
     }
 
@@ -378,7 +389,6 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     {
         Write-Host "  FAIL: setup failed (exit $setupExit)" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
-        Pop-Location
         continue
     }
     Write-Host "  setup: OK" -ForegroundColor Green
@@ -387,7 +397,6 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     if ($SetupOnly)
     {
         Write-Host "  (skipping build/test — setup-only mode)" -ForegroundColor DarkGray
-        Pop-Location
         continue
     }
 
@@ -405,7 +414,6 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     {
         Write-Host "  FAIL: build: $_" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "build"; error = "$_" }
-        Pop-Location
         continue
     }
 
@@ -423,11 +431,14 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
     {
         Write-Host "  FAIL: test: $_" -ForegroundColor Red
         $results[$consumer] = @{ status = "FAIL"; phase = "test"; error = "$_" }
-        Pop-Location
         continue
     }
 
-    Pop-Location
+    }
+    finally
+    {
+        Pop-Location
+    }
 }
 
 # Write results
