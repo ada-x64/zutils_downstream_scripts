@@ -189,16 +189,16 @@ resolve_repo_dir() {
             fail "  $consumer: git clone --bare failed" >&2
             return 1
         fi
-        # Set up fetch refspec so subsequent git fetch updates refs/heads/*.
-        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+        # Set up fetch refspec (remote-tracking avoids checked-out-branch conflicts).
+        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
         ok "  $consumer: cloned" >&2
     fi
 
-    # Ensure fetch refspec exists (fix pre-existing bare repos without one).
+    # Ensure fetch refspec is correct (remote-tracking avoids checked-out-branch conflicts).
     local cur_fetch
     cur_fetch=$(git -C "$bare_root" config --get remote.origin.fetch 2>/dev/null || true)
-    if [[ -z "$cur_fetch" ]]; then
-        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+    if [[ "$cur_fetch" != '+refs/heads/*:refs/remotes/origin/*' ]]; then
+        git -C "$bare_root" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
     fi
 
     # Fetch latest from origin.
@@ -210,9 +210,14 @@ resolve_repo_dir() {
     candidates=("$bare_root"/nanvix/v*)
     if [[ -d "${candidates[0]}" ]]; then
         local wt_dir="${candidates[-1]}"
-        # Update worktree to latest.
+        # Fetch and reset to latest from origin.
+        local branch
+        branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
         log "  $consumer: updating worktree at $wt_dir" >&2
-        git -C "$wt_dir" reset --hard >&2 2>&1 || true
+        git -C "$wt_dir" fetch origin >&2 2>&1 || true
+        if [[ -n "$branch" ]]; then
+            git -C "$wt_dir" reset --hard "origin/$branch" >&2 2>&1 || true
+        fi
         echo "$wt_dir"
         return 0
     fi
@@ -240,6 +245,20 @@ resolve_repo_dir() {
     fi
 
     local wt_dir="$bare_root/$target_ref"
+
+    # If the worktree directory already exists, update it instead of creating.
+    if [[ -d "$wt_dir" ]]; then
+        local branch
+        branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+        log "  $consumer: updating worktree at $wt_dir" >&2
+        git -C "$wt_dir" fetch origin >&2 2>&1 || true
+        if [[ -n "$branch" ]]; then
+            git -C "$wt_dir" reset --hard "origin/$branch" >&2 2>&1 || true
+        fi
+        echo "$wt_dir"
+        return 0
+    fi
+
     log "  $consumer: creating worktree for $target_ref" >&2
     git -C "$bare_root" worktree add "$wt_dir" "$target_ref" >&2 2>&1
     echo "$wt_dir"
@@ -302,7 +321,7 @@ run_linux() {
     echo ""
 
     for consumer in "${CONSUMERS[@]}"; do
-        log "--- Testing nanvix/$consumer ---"
+        log "--- Testing $consumer ---"
 
         local repo_dir
         if ! repo_dir=$(resolve_repo_dir "$consumer"); then

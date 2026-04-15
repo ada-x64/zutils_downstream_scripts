@@ -97,15 +97,15 @@ function Resolve-RepoDir
             Write-Host "  $Consumer`: git clone --bare failed" -ForegroundColor Red
             return $null
         }
-        # Set up fetch refspec so subsequent git fetch updates refs/heads/*.
-        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+        # Set up fetch refspec (remote-tracking avoids checked-out-branch conflicts).
+        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
         Write-Host "  $Consumer`: cloned" -ForegroundColor Green
     }
 
-    # Ensure fetch refspec exists (fix pre-existing bare repos without one).
+    # Ensure fetch refspec is correct (remote-tracking avoids checked-out-branch conflicts).
     $curFetch = git -C $bareRoot config --get remote.origin.fetch 2>$null
-    if (-not $curFetch) {
-        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/heads/*'
+    if ($curFetch -ne '+refs/heads/*:refs/remotes/origin/*') {
+        git -C $bareRoot config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
     }
 
     # Fetch latest from origin.
@@ -121,9 +121,14 @@ function Resolve-RepoDir
         if ($candidates.Count -gt 0)
         {
             $wtDir = $candidates[-1].FullName
-            # Update worktree to latest.
+            # Fetch and reset to latest from origin.
+            $branch = git -C $wtDir rev-parse --abbrev-ref HEAD 2>$null
             Write-Host "  $Consumer`: updating worktree at $wtDir" -ForegroundColor DarkGray
-            git -C $wtDir reset --hard 2>&1 | ForEach-Object { Write-Host "    $_" }
+            git -C $wtDir fetch origin 2>&1 | ForEach-Object { Write-Host "    $_" }
+            if ($branch)
+            {
+                git -C $wtDir reset --hard "origin/$branch" 2>&1 | ForEach-Object { Write-Host "    $_" }
+            }
             return $wtDir
         }
     }
@@ -165,6 +170,20 @@ function Resolve-RepoDir
     }
 
     $wtDir = Join-Path $bareRoot $targetRef
+
+    # If the worktree directory already exists, update it instead of creating.
+    if (Test-Path $wtDir)
+    {
+        $branch = git -C $wtDir rev-parse --abbrev-ref HEAD 2>$null
+        Write-Host "  $Consumer`: updating worktree at $wtDir" -ForegroundColor DarkGray
+        git -C $wtDir fetch origin 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($branch)
+        {
+            git -C $wtDir reset --hard "origin/$branch" 2>&1 | ForEach-Object { Write-Host "    $_" }
+        }
+        return $wtDir
+    }
+
     Write-Host "  $Consumer`: creating worktree for $targetRef" -ForegroundColor DarkGray
     git -C $bareRoot worktree add $wtDir $targetRef 2>&1 |
         ForEach-Object { Write-Host "    $_" }
@@ -257,7 +276,7 @@ for ($i = 0; $i -lt $Consumers.Count; $i++)
 {
     $consumer = $Consumers[$i]
     $repoDir = $RepoPaths[$i]
-    Write-Host "`n--- Testing nanvix/$consumer ---" -ForegroundColor Yellow
+    Write-Host "`n--- Testing $consumer ---" -ForegroundColor Yellow
     Write-Host "  Repo: $repoDir"
 
     if (-not (Test-Path $repoDir))
