@@ -185,7 +185,7 @@ resolve_repo_dir() {
     if [[ ! -d "$bare_root" ]]; then
         log "  $consumer: cloning bare repo to $bare_root" >&2
         mkdir -p "$repos_root"
-        if ! git clone --bare "https://github.com/$consumer.git" "$bare_root" 2>&1; then
+        if ! git clone --bare "https://github.com/$consumer.git" "$bare_root" >&2; then
             fail "  $consumer: git clone --bare failed" >&2
             return 1
         fi
@@ -203,7 +203,7 @@ resolve_repo_dir() {
 
     # Fetch latest from origin.
     log "  $consumer: fetching latest" >&2
-    git -C "$bare_root" fetch origin --prune 2>&1 || true
+    git -C "$bare_root" fetch origin --prune >&2 || true
 
     # Look for an existing nanvix/v* worktree directory.
     local candidates
@@ -214,9 +214,9 @@ resolve_repo_dir() {
         local branch
         branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
         log "  $consumer: updating worktree at $wt_dir" >&2
-        git -C "$wt_dir" fetch origin 2>&1 || true
+        git -C "$wt_dir" fetch origin >&2 || true
         if [[ -n "$branch" ]]; then
-            git -C "$wt_dir" reset --hard "origin/$branch" 2>&1 || true
+            git -C "$wt_dir" reset --hard "origin/$branch" >&2 || true
         fi
         echo "$wt_dir"
         return 0
@@ -251,16 +251,16 @@ resolve_repo_dir() {
         local branch
         branch=$(git -C "$wt_dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
         log "  $consumer: updating worktree at $wt_dir" >&2
-        git -C "$wt_dir" fetch origin 2>&1 || true
+        git -C "$wt_dir" fetch origin >&2 || true
         if [[ -n "$branch" ]]; then
-            git -C "$wt_dir" reset --hard "origin/$branch" 2>&1 || true
+            git -C "$wt_dir" reset --hard "origin/$branch" >&2 || true
         fi
         echo "$wt_dir"
         return 0
     fi
 
     log "  $consumer: creating worktree for $target_ref" >&2
-    git -C "$bare_root" worktree add "$wt_dir" "$target_ref" 2>&1
+    git -C "$bare_root" worktree add "$wt_dir" "$target_ref" >&2
     echo "$wt_dir"
 }
 

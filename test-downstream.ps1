@@ -335,8 +335,8 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
         # Clean cached artifacts so downloads are forced (matches bash behavior).
         $buildroot = Join-Path $repoDir ".nanvix\buildroot"
         $cache = Join-Path $repoDir ".nanvix\cache"
-        if (Test-Path $buildroot) { Remove-Item -Recurse -Force $buildroot }
-        if (Test-Path $cache) { Remove-Item -Recurse -Force $cache }
+        if (Test-Path $buildroot) { Remove-Item -Recurse -Force $buildroot -ErrorAction SilentlyContinue }
+        if (Test-Path $cache) { Remove-Item -Recurse -Force $cache -ErrorAction SilentlyContinue }
         Write-Host "  Cleaned buildroot and cache" -ForegroundColor DarkGray
         $manifest = Join-Path $repoDir ".nanvix\nanvix.toml"
         $inDeps = $false
