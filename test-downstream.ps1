@@ -291,7 +291,7 @@ for ($i = 0; $i -lt $Consumers.Count; $i++)
     if (Test-Path $venvDir)
     {
         Write-Host "  Removing existing venv..."
-        Remove-Item -Recurse -Force $venvDir
+        Remove-Item -Recurse -Force $venvDir -ErrorAction SilentlyContinue
     }
 
     # Create fresh venv and install our wheel
