@@ -1,0 +1,312 @@
+# test-downstream.ps1 — Windows downstream test runner.
+#
+# Installs a local nanvix-zutil wheel into a fresh venv per consumer repo
+# and runs setup / build / test.
+#
+# Works in two modes:
+#   1. Standalone (native Windows) — resolves repos from $ReposRoot using
+#      the bare-repo / worktree layout, builds the wheel if needed.
+#   2. WSL-launched — receives pre-resolved $RepoPaths and $WheelPath from
+#      test-downstream.sh via pwsh.exe.
+#
+# Usage:
+#   # Standalone — resolve repos and build wheel automatically:
+#   pwsh test-downstream.ps1 -ZutilsRoot C:\path\to\zutils
+#
+#   # Standalone — setup only, specific consumer:
+#   pwsh test-downstream.ps1 -ZutilsRoot C:\path\to\zutils -Consumers sqlite -SetupOnly
+#
+#   # WSL-launched — paths pre-resolved:
+#   pwsh test-downstream.ps1 -WheelPath C:\tmp\wheel.whl -RepoPaths C:\repos\... -Consumers sqlite
+
+param(
+    [string]$WheelPath,
+    [string]$ZutilsRoot,
+    [string[]]$Consumers = @("sqlite", "cpython"),
+    [string[]]$RepoPaths,
+    [string]$ReposRoot = (Join-Path $env:USERPROFILE "repos\nanvix"),
+    [string]$ResultsFile = (Join-Path $env:TEMP "nanvix-downstream-results.json"),
+    [switch]$SetupOnly,
+    [switch]$SkipBuild,
+    [switch]$ForceFallback
+)
+
+# ForceFallback implies SetupOnly (same as bash script).
+if ($ForceFallback) { $SetupOnly = [switch]::Present }
+
+$ErrorActionPreference = 'Continue'
+$results = @{}
+
+# Ensure GnuWin32 Make is on PATH (common install location)
+$gnuwin32 = "C:\Program Files (x86)\GnuWin32\bin"
+if ((Test-Path $gnuwin32) -and ($env:PATH -notlike "*GnuWin32*")) {
+    $env:PATH = "$gnuwin32;$env:PATH"
+    Write-Host "Injected GnuWin32 into PATH: $gnuwin32" -ForegroundColor DarkGray
+}
+
+# --- Resolve-RepoDir ----------------------------------------------------------
+# Mirrors resolve_repo_dir() from test-downstream.sh.
+# Looks for a bare repo at $ReposRoot\$Consumer, scans for existing nanvix\v*
+# worktree directories, and creates one if none exist.
+function Resolve-RepoDir {
+    param(
+        [string]$Consumer,
+        [string]$Root
+    )
+
+    $bareRoot = Join-Path $Root $Consumer
+
+    if (-not (Test-Path $bareRoot)) {
+        Write-Host "  $Consumer`: no repo at $bareRoot" -ForegroundColor Red
+        return $null
+    }
+
+    # Look for existing nanvix\v* worktree directories.
+    $wtParent = Join-Path $bareRoot "nanvix"
+    if (Test-Path $wtParent) {
+        $candidates = Get-ChildItem -Path $wtParent -Directory -Filter "v*" |
+            Sort-Object Name
+        if ($candidates.Count -gt 0) {
+            return $candidates[-1].FullName
+        }
+    }
+
+    # No worktree yet — determine the default branch and create one.
+    $defaultRef = $null
+    try {
+        $symRef = git -C $bareRoot symbolic-ref refs/remotes/origin/HEAD 2>$null
+        if ($symRef -match "refs/remotes/origin/(.+)") {
+            $defaultRef = $Matches[1]
+        }
+    } catch {}
+
+    if (-not $defaultRef) {
+        Write-Host "  $Consumer`: no nanvix\v* worktree and cannot determine default branch" -ForegroundColor Red
+        return $null
+    }
+
+    $wtDir = Join-Path $bareRoot $defaultRef
+    Write-Host "  $Consumer`: creating worktree for $defaultRef" -ForegroundColor DarkGray
+    git -C $bareRoot worktree add $wtDir $defaultRef 2>&1 |
+        ForEach-Object { Write-Host "    $_" }
+    return $wtDir
+}
+
+# --- Build-Wheel --------------------------------------------------------------
+# Builds a nanvix-zutil wheel from $ZutilsRoot into a temp directory.
+function Build-Wheel {
+    param([string]$ZutilsPath)
+
+    $wheelDir = Join-Path $env:TEMP "nanvix-downstream-test\wheel"
+    if (-not (Test-Path $wheelDir)) {
+        New-Item -ItemType Directory -Path $wheelDir -Force | Out-Null
+    }
+
+    if ($SkipBuild) {
+        $existing = Get-ChildItem -Path $wheelDir -Filter "*.whl" -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($existing) {
+            Write-Host "Reusing: $($existing.Name)" -ForegroundColor Green
+            return $existing.FullName
+        }
+        Write-Host "FAIL: No wheel found in $wheelDir. Run without -SkipBuild first." -ForegroundColor Red
+        exit 1
+    }
+
+    Write-Host "Building nanvix-zutil wheel from $ZutilsPath" -ForegroundColor Cyan
+    Remove-Item -Path (Join-Path $wheelDir "*.whl") -Force -ErrorAction SilentlyContinue
+
+    pip wheel --no-deps --wheel-dir $wheelDir $ZutilsPath 2>&1 |
+        Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+
+    $built = Get-ChildItem -Path $wheelDir -Filter "*.whl" -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if (-not $built) {
+        Write-Host "FAIL: Wheel build produced no .whl file" -ForegroundColor Red
+        exit 1
+    }
+    Write-Host "Built: $($built.Name)" -ForegroundColor Green
+    return $built.FullName
+}
+
+# --- Resolve wheel path -------------------------------------------------------
+if (-not $WheelPath) {
+    if (-not $ZutilsRoot) {
+        Write-Host "ERROR: Provide either -WheelPath or -ZutilsRoot" -ForegroundColor Red
+        exit 1
+    }
+    $WheelPath = Build-Wheel -ZutilsPath $ZutilsRoot
+}
+
+# --- Resolve repo paths if not provided ---------------------------------------
+if (-not $RepoPaths) {
+    Write-Host "Resolving repos from $ReposRoot ..." -ForegroundColor DarkGray
+    $resolvedPaths = @()
+    $resolvedConsumers = @()
+    foreach ($c in $Consumers) {
+        $dir = Resolve-RepoDir -Consumer $c -Root $ReposRoot
+        if ($dir) {
+            $resolvedPaths += $dir
+            $resolvedConsumers += $c
+        } else {
+            $results[$c] = @{ status = "SKIP"; reason = "not found at $ReposRoot\$c" }
+        }
+    }
+    $RepoPaths = $resolvedPaths
+    $Consumers = $resolvedConsumers
+}
+
+Write-Host "`n=== nanvix-zutil Downstream Test (Windows) ===" -ForegroundColor Cyan
+Write-Host "Wheel: $WheelPath"
+Write-Host "Consumers: $($Consumers -join ', ')"
+Write-Host "Repos root: $ReposRoot"
+Write-Host "Setup only: $SetupOnly"
+Write-Host ""
+
+for ($i = 0; $i -lt $Consumers.Count; $i++) {
+    $consumer = $Consumers[$i]
+    $repoDir = $RepoPaths[$i]
+    Write-Host "`n--- Testing nanvix/$consumer ---" -ForegroundColor Yellow
+    Write-Host "  Repo: $repoDir"
+
+    if (-not (Test-Path $repoDir)) {
+        Write-Host "  SKIP: repo not found at $repoDir" -ForegroundColor Red
+        $results[$consumer] = @{ status = "SKIP"; reason = "not found" }
+        continue
+    }
+
+    # Clean any existing venv to force reinstall with our wheel
+    $venvDir = Join-Path $repoDir ".nanvix\venv"
+    if (Test-Path $venvDir) {
+        Write-Host "  Removing existing venv..."
+        Remove-Item -Recurse -Force $venvDir
+    }
+
+    # Create fresh venv and install our wheel
+    Write-Host "  Creating venv and installing local wheel..."
+    try {
+        python -m venv $venvDir
+        $venvPip = Join-Path $venvDir "Scripts\pip.exe"
+        $venvPython = Join-Path $venvDir "Scripts\python.exe"
+        & $venvPip install --quiet $WheelPath
+        if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+
+        # Verify installed version
+        $ver = & $venvPython -c "import nanvix_zutil; print('OK')" 2>&1
+        Write-Host "  nanvix_zutil import: $ver"
+    }
+    catch {
+        Write-Host "  FAIL: venv setup failed: $_" -ForegroundColor Red
+        $results[$consumer] = @{ status = "FAIL"; phase = "venv"; error = "$_" }
+        continue
+    }
+
+    # The shim code that z.ps1 uses to work around os.getuid/os.getgid
+    $ShimCode = @'
+import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getgid",lambda:0);from nanvix_zutil.__main__ import main;sys.exit(main())
+'@
+
+    # Phase 1: setup
+    Write-Host "  Running: nanvix-zutil setup" -ForegroundColor Cyan
+    Push-Location $repoDir
+
+    if ($ForceFallback) {
+        # Parse [dependencies] and set NANVIX_VERSION_<NAME> env vars
+        # to force fallback resolution.
+        Write-Host "  Forcing dependency fallback..." -ForegroundColor Yellow
+        $manifest = Join-Path $repoDir ".nanvix\nanvix.toml"
+        $inDeps = $false
+        foreach ($line in Get-Content $manifest) {
+            if ($line -match '^\[dependencies\]') { $inDeps = $true; continue }
+            if ($line -match '^\[') { $inDeps = $false; continue }
+            if ($inDeps -and $line -match '^([a-zA-Z0-9_-]+)\s*=\s*"([^"]+)"') {
+                $depName = $Matches[1].ToUpper() -replace '-','_'
+                $depVer = $Matches[2]
+                $envKey = "NANVIX_VERSION_$depName"
+                $envVal = "$depVer-nanvix-99.99.99"
+                [Environment]::SetEnvironmentVariable($envKey, $envVal, "Process")
+                Write-Host "    $envKey=$envVal" -ForegroundColor DarkGray
+            }
+        }
+    }
+
+    & $venvPython -c $ShimCode setup 2>&1 | ForEach-Object { Write-Host "    $_" }
+    $setupExit = $LASTEXITCODE
+
+    if ($ForceFallback) {
+        if ($setupExit -eq 7) {
+            Write-Host "  setup: DEGRADED (exit 7) — fallback reporting works" -ForegroundColor Green
+            $results[$consumer] = @{ status = "OK"; phases = @("fallback verified") }
+        } elseif ($setupExit -eq 0) {
+            Write-Host "  FAIL: expected exit 7 but got 0 — fallback not triggered" -ForegroundColor Red
+            $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "fallback not triggered" }
+        } else {
+            Write-Host "  FAIL: expected exit 7 but got $setupExit" -ForegroundColor Red
+            $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
+        }
+        Pop-Location
+        continue
+    }
+
+    if ($setupExit -ne 0) {
+        Write-Host "  FAIL: setup failed (exit $setupExit)" -ForegroundColor Red
+        $results[$consumer] = @{ status = "FAIL"; phase = "setup"; error = "exit $setupExit" }
+        Pop-Location
+        continue
+    }
+    Write-Host "  setup: OK" -ForegroundColor Green
+    $results[$consumer] = @{ status = "OK"; phases = @("setup") }
+
+    if ($SetupOnly) {
+        Write-Host "  (skipping build/test — setup-only mode)" -ForegroundColor DarkGray
+        Pop-Location
+        continue
+    }
+
+    # Phase 2: build (with Docker)
+    Write-Host "  Running: nanvix-zutil --with-docker build" -ForegroundColor Cyan
+    try {
+        & $venvPython -c $ShimCode --with-docker build 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0) { throw "build failed (exit $LASTEXITCODE)" }
+        Write-Host "  build: OK" -ForegroundColor Green
+        $results[$consumer].phases += "build"
+    }
+    catch {
+        Write-Host "  FAIL: build: $_" -ForegroundColor Red
+        $results[$consumer] = @{ status = "FAIL"; phase = "build"; error = "$_" }
+        Pop-Location
+        continue
+    }
+
+    # Phase 3: test (with Docker)
+    Write-Host "  Running: nanvix-zutil --with-docker test" -ForegroundColor Cyan
+    try {
+        & $venvPython -c $ShimCode --with-docker test 2>&1 | ForEach-Object { Write-Host "    $_" }
+        if ($LASTEXITCODE -ne 0) { throw "test failed (exit $LASTEXITCODE)" }
+        Write-Host "  test: OK" -ForegroundColor Green
+        $results[$consumer].phases += "test"
+    }
+    catch {
+        Write-Host "  FAIL: test: $_" -ForegroundColor Red
+        $results[$consumer] = @{ status = "FAIL"; phase = "test"; error = "$_" }
+        Pop-Location
+        continue
+    }
+
+    Pop-Location
+}
+
+# Write results
+Write-Host "`n=== Results ===" -ForegroundColor Cyan
+$json = $results | ConvertTo-Json -Depth 3
+$json | Out-File -FilePath $ResultsFile -Encoding utf8
+Write-Host $json
+
+$failed = ($results.Values | Where-Object { $_.status -ne "OK" }).Count
+if ($failed -gt 0) {
+    Write-Host "`n$failed consumer(s) FAILED" -ForegroundColor Red
+    exit 1
+} else {
+    Write-Host "`nAll consumers passed!" -ForegroundColor Green
+    exit 0
+}
