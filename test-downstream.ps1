@@ -400,7 +400,7 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
         continue
     }
 
-    # Phase 2: build (with Docker)
+    # Phase 2: build (always --with-docker on Windows)
     Write-Host "  Running: nanvix-zutil --with-docker build" -ForegroundColor Cyan
     try
     {
@@ -417,7 +417,7 @@ import os,sys;os.getuid=getattr(os,"getuid",lambda:0);os.getgid=getattr(os,"getg
         continue
     }
 
-    # Phase 3: test (with Docker)
+    # Phase 3: test (always --with-docker on Windows)
     Write-Host "  Running: nanvix-zutil --with-docker test" -ForegroundColor Cyan
     try
     {

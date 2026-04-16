@@ -6,24 +6,27 @@
 # consumer, and runs setup / build / test.
 #
 # Supports two platforms:
-#   linux   — runs directly via python3 + Docker (default on Linux/macOS)
-#   windows — launches pwsh.exe from WSL to run on the Windows host
+#   linux   — runs natively by default; pass --with-docker to use Docker
+#   windows — always uses --with-docker (launches pwsh.exe from WSL)
 #
 # Usage:
 #   bash test-downstream.sh [options] [consumer...]
 #
 # Options:
 #   --platform linux|windows|both   Platform to test (default: both)
+#   --with-docker                   Run build/test inside Docker (Linux only;
+#                                   always used on Windows)
 #   --repos-root DIR                Local repos root (default: ~/repos/nanvix)
 #   --win-repos-root DIR            Windows-side repos root for native NTFS perf
 #                                   (default: auto-detected from %USERPROFILE%)
 #   --force-fallback                Force dependency version fallback (exit 7)
-#   --setup-only                    Only run setup (no Docker needed)
+#   --setup-only                    Only run setup
 #   --skip-build                    Skip wheel build (reuse existing)
 #   -h, --help                      Show this help
 #
 # Examples:
-#   bash test-downstream.sh                            # Both platforms, all consumers
+#   bash test-downstream.sh                            # Both platforms, all consumers (native)
+#   bash test-downstream.sh --with-docker              # Build/test inside Docker
 #   bash test-downstream.sh --setup-only sqlite        # Setup only, sqlite
 #   bash test-downstream.sh --force-fallback sqlite    # Test fallback reporting
 #   bash test-downstream.sh --platform both            # Run on both platforms
@@ -31,7 +34,7 @@
 #
 # Requirements:
 #   - Python 3.12+, git, gh (GitHub CLI), GH_TOKEN env var
-#   - Docker (only for build/test phases, not needed with --setup-only)
+#   - Docker (only when --with-docker is passed, or on Windows)
 #   - Windows mode: WSL with pwsh.exe accessible, Docker Desktop on host
 
 set -euo pipefail
@@ -62,6 +65,7 @@ PLATFORM=""
 SETUP_ONLY=false
 SKIP_BUILD=false
 FORCE_FALLBACK=false
+WITH_DOCKER=false
 CONSUMERS=()
 USER_CONSUMERS=false
 
@@ -93,6 +97,10 @@ while [[ $# -gt 0 ]]; do
         SETUP_ONLY=true
         shift
         ;;
+    --with-docker)
+        WITH_DOCKER=true
+        shift
+        ;;
     --skip-build)
         SKIP_BUILD=true
         shift
@@ -103,7 +111,7 @@ while [[ $# -gt 0 ]]; do
         shift
         ;;
     --help | -h)
-        head -35 "$0" | grep '^#' | sed 's/^# \?//'
+        head -38 "$0" | grep '^#' | sed 's/^# \?//'
         exit 0
         ;;
     *)
@@ -417,15 +425,20 @@ run_linux() {
             continue
         fi
 
-        if ! command -v docker &>/dev/null; then
-            log "  Docker not available — skipping build/test"
-            results+=("$consumer: OK ($phases, no docker)")
-            continue
+        # Build docker flag for subcommands.
+        local docker_flag=""
+        if [[ "$WITH_DOCKER" == true ]]; then
+            if ! command -v docker &>/dev/null; then
+                log "  --with-docker requested but Docker not available — skipping build/test"
+                results+=("$consumer: OK ($phases, no docker)")
+                continue
+            fi
+            docker_flag="--with-docker"
         fi
 
         # Phase 2: build
-        log "  Running: nanvix-zutil --with-docker build"
-        if (cd "$repo_dir" && "$venv_python" -m nanvix_zutil --with-docker build 2>&1); then
+        log "  Running: nanvix-zutil $docker_flag build"
+        if (cd "$repo_dir" && "$venv_python" -m nanvix_zutil $docker_flag build 2>&1); then
             ok "  $consumer build: OK"
             phases="$phases,build"
         else
@@ -436,8 +449,8 @@ run_linux() {
         fi
 
         # Phase 3: test
-        log "  Running: nanvix-zutil --with-docker test"
-        if (cd "$repo_dir" && "$venv_python" -m nanvix_zutil --with-docker test 2>&1); then
+        log "  Running: nanvix-zutil $docker_flag test"
+        if (cd "$repo_dir" && "$venv_python" -m nanvix_zutil $docker_flag test 2>&1); then
             ok "  $consumer test: OK"
             phases="$phases,test"
         else
